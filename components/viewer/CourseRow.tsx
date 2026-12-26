@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import clsx from "clsx";
-import { describe, fix, courseGpaFromNormalizedScore, isFull } from "@/lib/scoreParser";
+import { scoreLabel, normalizeScoreFromIsop, fix, courseGpaFromNormalizedScore, isFull, checkScore } from "@/lib/scoreParser";
 import { makeScoreGradient } from "@/lib/colorize";
 import { IconWarning } from "@/components/Icons";
 import type { Course } from "@/lib/scoreParser";
@@ -10,6 +10,7 @@ import type { Course } from "@/lib/scoreParser";
 type CourseRowProps = {
   course: Course;
   index: number;
+  classic: boolean;
   hideText: boolean;
   judgeByGpa: boolean;
   onTamper: (index: number, value: string) => void;
@@ -19,16 +20,17 @@ type CourseRowProps = {
 export function CourseRow({
   course,
   index,
+  classic,
   hideText,
   judgeByGpa,
   onTamper,
   onUntamper,
 }: CourseRowProps) {
   const [showExtras, setShowExtras] = useState(false);
-  const [inputValue, setInputValue] = useState(String(course.score));
+  const [inputValue, setInputValue] = useState(scoreLabel(course.score));
 
   useEffect(() => {
-    setInputValue(String(course.score));
+    setInputValue(scoreLabel(course.score));
   }, [course.score]);
 
   const tampered = useMemo(
@@ -45,16 +47,14 @@ export function CourseRow({
   );
 
   const handleSubmit = () => {
-    onTamper(index, inputValue.trim());
+    const value = inputValue.trim().toUpperCase();
+    setInputValue(scoreLabel(course.score));
+    const normalized = checkScore(value) ? value : String(normalizeScoreFromIsop(value));
+    if (checkScore(normalized) && normalized !== String(course.score)) onTamper(index, normalized);
   };
 
   const courseExtras = course.extras ?? [];
   const hasExtras = courseExtras.length > 0;
-  const numericScore = Number(course.score);
-  const shouldHideRight =
-    hideText &&
-    (gpa !== null ||
-      (!Number.isNaN(numericScore) && Number.isFinite(numericScore) && numericScore < 60));
 
   const toggleExtras = () => {
     if (hasExtras) {
@@ -63,21 +63,21 @@ export function CourseRow({
   };
 
   return (
-    <div className={clsx("relative shadow-[0_-1px_0_#7f7f7f]", tampered && "[&_*]:line-through [&_*]:decoration-red-500/50")}>
+    <div className={clsx("course-row", tampered && "[&_*]:line-through [&_*]:decoration-red-500/50")}>
       <div
         className={clsx(
-          "flex p-1 text-black [text-shadow:0_0_3px_white] relative",
+          "course-content",
           !tampered && isFull(course.score) && "rainbow"
         )}
         style={{ background }}
       >
-        <div className="flex-[0_0_3.5em] text-center overflow-hidden min-w-0 [&>*]:z-[5]">
+        <div className="credit-cell">
           <div className="flex flex-col items-center justify-center transition-opacity duration-150 ease-out w-full h-fit min-w-0 py-[0.15rem]">
-            <div className="leading-[1.1] font-semibold w-full">{fix(course.credit, 1)}</div>
-            <div className="text-[60%] w-full">学分</div>
+            <div className="course-main">{fix(course.credit, 1)}</div>
+            <div className="course-sub">学分</div>
           </div>
         </div>
-        <div className="flex-1 min-w-0 [&>*]:z-[5]">
+        <div className="course-info flex-1 min-w-0">
           <div
             className={clsx(
               "flex flex-col items-start justify-center transition-opacity duration-150 ease-out w-full h-fit min-w-0 py-[0.15rem] text-left",
@@ -86,7 +86,7 @@ export function CourseRow({
             onClick={toggleExtras}
             role={hasExtras ? "button" : undefined}
           >
-            <div className="leading-[1.1] font-medium w-full">
+            <div className="course-main">
               {tampered && (
                 <span
                   className="prevent-click-handler inline-block cursor-pointer px-1 rounded mr-[0.4em] text-red-500 [&]:!no-underline [&>*]:!no-underline hover:bg-red-500 hover:text-white hover:[text-shadow:none] relative group"
@@ -102,7 +102,7 @@ export function CourseRow({
               )}
               {course.name}
             </div>
-            <div className="text-[60%] w-full mt-[0.35em]">{course.details}</div>
+            <div className="course-sub">{classic ? course.details : course.type}</div>
             {hasExtras && (
               <div
                 className={clsx(
@@ -135,17 +135,20 @@ export function CourseRow({
             )}
           </div>
         </div>
-        <div className="flex-[0_0_3.5em] text-center overflow-hidden min-w-0 [&>*]:z-[5]">
+        <div className={clsx("score-cell", /[\u4e00-\u9fff]{3}/.test(scoreLabel(course.score)) && "wide-label")}>
           <div
             className={clsx(
               "flex flex-col items-center justify-center transition-opacity duration-150 ease-out w-full h-fit min-w-0 py-[0.15rem] text-center max-w-[4em]",
-              shouldHideRight && "opacity-0"
+              hideText && "opacity-0"
             )}
           >
-            <div className="leading-[1.1] font-semibold w-full overflow-hidden text-ellipsis whitespace-nowrap">
+            <div className="course-main">
               <input
                 type="text"
-                className="bg-transparent border-0 font-inherit text-center w-full max-w-[4em] text-inherit [text-shadow:0_0_3px_white] leading-[1em] p-0 m-0 overflow-hidden text-ellipsis cursor-pointer focus:cursor-text"
+                aria-label={course.name + " 的模拟成绩"}
+                disabled={hideText}
+                autoComplete="off"
+                className="w-full text-center cursor-pointer focus:cursor-text"
                 value={inputValue}
                 onChange={(event) => setInputValue(event.target.value)}
                 onBlur={handleSubmit}
@@ -156,9 +159,7 @@ export function CourseRow({
                 }}
               />
             </div>
-            <div className="text-[60%] w-full overflow-hidden text-ellipsis whitespace-nowrap">
-              {gpa !== null ? gpa.toFixed(3) : describe(course.score)}
-            </div>
+            {gpa !== null && <div className="course-sub">{gpa.toFixed(classic ? 2 : 3)}</div>}
           </div>
         </div>
       </div>

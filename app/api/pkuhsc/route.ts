@@ -1,16 +1,13 @@
 import { createCipheriv, randomBytes } from 'node:crypto';
-import type { NextRequest } from 'next/server';
-import { Agent } from 'undici';
+import { GID_REGEX } from '@/lib/gid';
+import { isLocalRequest } from '@/lib/localRequest';
 
 const AES_CHARS = 'ABCDEFGHJKMNPQRSTWXYZabcdefhijkmnprstwxyz2345678';
-const GRADE_INDEX_URL = 'https://apps.bjmu.edu.cn/jwapp/sys/cjcx/*default/index.do';
-const GRADE_QUERY_URL = 'https://apps.bjmu.edu.cn/jwapp/sys/cjcx/modules/cjcx/xscjcx.do';
-const GRADE_SERVICE_GID =
-    'V3hMVFErb1V5QzlMTmVSUFZNd3E0Z3kxQzRxeE1VQWlPemFDQnJJWVV2cUNBQzVLVWVDM0R0Q2VRbzNPM1Q4MDlKQlcxK2NDWXFKZXVndkFvaXlFdnc9PQ';
-const GID_LENGTH = 118;
-const GID_ALLOWED = /^[A-Za-z0-9]+$/;
+const AUTH_ORIGIN = 'https://auth.bjmu.edu.cn';
+const GRADE_ORIGIN = 'https://apps.bjmu.edu.cn';
+const GRADE_INDEX_URL = `${GRADE_ORIGIN}/jwapp/sys/cjcx/*default/index.do`;
+const GRADE_QUERY_URL = `${GRADE_ORIGIN}/jwapp/sys/cjcx/modules/cjcx/xscjcx.do`;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const LOG_PREFIX = '[PKUHSC]';
 const INPUT_TAG_REGEX = /<input\b[^>]*>/gi;
 const VALUE_ATTR_REGEX = /value\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))/i;
 
@@ -19,149 +16,81 @@ const baseHeaders = {
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36',
     Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
     'Accept-Language': 'zh-CN,zh;q=0.9',
-    Connection: 'keep-alive',
 } as const;
 
-const insecureAgent = new Agent({
-    connect: {
-        rejectUnauthorized: false,
-    },
-});
+const responseHeaders = { 'Cache-Control': 'private, no-store' };
 
-type CredentialPayload = {
-    username?: string;
-    password?: string;
-    gid?: string | null;
-};
-
-type NodeRequestInit = RequestInit & {
-    dispatcher?: Agent;
-    maxRedirects?: number;
-};
-
-function logError(message: string, meta?: Record<string, unknown>) {
-    if (meta) {
-        console.error(`${LOG_PREFIX} ${message}`, meta);
-        return;
-    }
-    console.error(`${LOG_PREFIX} ${message}`);
+function failure(errMsg: string, status: number) {
+    return Response.json({ success: false, errMsg }, { status, headers: responseHeaders });
 }
 
-class SimpleCookieJar {
-    private store = new Map<string, Map<string, string>>();
+// One short-lived session per query. Never forward browser cookies or copy sign-in
+// cookies to the grades origin. Authentication hands off via the school's redirect.
+class MedSession {
+    private readonly jars = new Map<string, Map<string, string>>();
+    private readonly signal: AbortSignal;
 
-    set(domain: string, name: string, value: string) {
-        const normalized = domain.replace(/^\./, '').toLowerCase();
-        if (!this.store.has(normalized)) {
-            this.store.set(normalized, new Map());
-        }
-        this.store.get(normalized)!.set(name, value);
+    constructor(request: Request) {
+        this.signal = AbortSignal.any([request.signal, AbortSignal.timeout(30000)]);
     }
 
-    getHeader(url: string) {
-        const host = new URL(url).hostname.toLowerCase();
-        const parts: string[] = [];
-        for (const [domain, cookies] of this.store.entries()) {
-            if (host === domain || host.endsWith(`.${domain}`)) {
-                for (const [name, value] of cookies.entries()) {
-                    parts.push(`${name}=${value}`);
-                }
+    async load(input: string, form?: URLSearchParams) {
+        let url = new URL(input);
+        for (let step = 0; step <= 10; step++) {
+            const { origin, protocol, username, password } = url;
+            if (protocol !== 'https:' || username || password || (origin !== AUTH_ORIGIN && origin !== GRADE_ORIGIN)) {
+                throw new Error('不支持的医学部跳转地址');
             }
-        }
-        return parts.join('; ');
-    }
-}
-
-function storeCookies(jar: SimpleCookieJar, response: Response, url: string) {
-    const setCookies = response.headers.getSetCookie?.() ?? [];
-    if (!setCookies.length) return;
-    const originHost = new URL(url).hostname;
-
-    for (const cookieEntry of setCookies) {
-        const segments = cookieEntry.split(';');
-        const [nameValue, ...attrs] = segments;
-        if (!nameValue) continue;
-        const eqIndex = nameValue.indexOf('=');
-        if (eqIndex === -1) continue;
-        const name = nameValue.slice(0, eqIndex).trim();
-        const value = nameValue.slice(eqIndex + 1).trim();
-        if (!name) continue;
-
-        let domain = originHost;
-        for (const attr of attrs) {
-            const [key, attrValue] = attr.split('=');
-            if (key && key.trim().toLowerCase() === 'domain' && attrValue) {
-                domain = attrValue.trim();
-                break;
+            const cookies = this.jars.get(origin) ?? new Map<string, string>();
+            this.jars.set(origin, cookies);
+            const headers = new Headers(baseHeaders);
+            if (cookies.size) {
+                headers.set('Cookie', Array.from(cookies, ([name, value]) => `${name}=${value}`).join('; '));
             }
-        }
+            if (form) {
+                headers.set('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
+                headers.set('Origin', origin);
+                headers.set('Referer', origin === AUTH_ORIGIN ? input : GRADE_INDEX_URL);
+                if (origin === GRADE_ORIGIN) headers.set('X-Requested-With', 'XMLHttpRequest');
+            }
 
-        jar.set(domain, name, value);
+            const response = await fetch(url, {
+                method: form ? 'POST' : 'GET',
+                headers,
+                body: form?.toString(),
+                cache: 'no-store',
+                redirect: 'manual',
+                signal: this.signal,
+            });
+            for (const entry of response.headers.getSetCookie()) {
+                const pair = entry.split(';', 1)[0];
+                const separator = pair.indexOf('=');
+                if (separator <= 0) continue;
+                const name = pair.slice(0, separator).trim();
+                const value = pair.slice(separator + 1).trim();
+                if (!value || /;\s*max-age=0(?:;|$)/i.test(entry)) cookies.delete(name);
+                else cookies.set(name, value);
+            }
+            if (!REDIRECT_STATUSES.has(response.status)) return { response, url };
+
+            await response.body?.cancel();
+            const location = response.headers.get('location');
+            // 307 and 308 would replay the submitted form at another URL.
+            if (!location || (form && (response.status === 307 || response.status === 308))) {
+                throw new Error('医学部服务返回了无法处理的跳转');
+            }
+            form = undefined;
+            url = new URL(location, url);
+        }
+        throw new Error('重定向次数过多');
     }
-}
-
-async function fetchWithCookies(inputUrl: string, jar: SimpleCookieJar, options: NodeRequestInit = {}) {
-    const { maxRedirects = 10, ...rest } = options;
-    let currentUrl = inputUrl;
-    let currentOptions: NodeRequestInit = {
-        ...rest,
-    };
-
-    for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount += 1) {
-        const headers = new Headers(currentOptions.headers ?? {});
-        const cookieHeader = jar.getHeader(currentUrl);
-        if (cookieHeader) {
-            headers.set('cookie', cookieHeader);
-        }
-
-        const finalOptions: NodeRequestInit = {
-            ...currentOptions,
-            redirect: 'manual',
-            dispatcher: insecureAgent,
-            headers,
-        };
-
-        const response = await fetch(currentUrl, finalOptions);
-        storeCookies(jar, response, currentUrl);
-
-        if (!REDIRECT_STATUSES.has(response.status)) {
-            return { response, url: currentUrl };
-        }
-
-        const location = response.headers.get('location');
-        if (!location) {
-            throw new Error('收到重定向但缺少 Location 头');
-        }
-        currentUrl = new URL(location, currentUrl).toString();
-
-        const status = response.status;
-        if (
-            status === 303 ||
-            (status === 302 &&
-                currentOptions.method &&
-                currentOptions.method !== 'GET' &&
-                currentOptions.method !== 'HEAD')
-        ) {
-            currentOptions = {
-                ...currentOptions,
-                method: 'GET',
-                body: undefined,
-            };
-        }
-    }
-
-    throw new Error('重定向次数过多');
-}
-
-function isValidGid(value: string) {
-    return value.length === GID_LENGTH && GID_ALLOWED.test(value);
 }
 
 function buildLoginUrl(gid: string) {
     const timestamp = Date.now();
     const service = `${GRADE_INDEX_URL}?t_s=${timestamp}&amp_sec_version_=1&gid_=${gid}&EMAP_LANG=zh&THEME=bjmu#/cjcx`;
     const encoded = strictEncodeURIComponent(service);
-    return `https://auth.bjmu.edu.cn/authserver/login?service=${encoded}`;
+    return `${AUTH_ORIGIN}/authserver/login?service=${encoded}`;
 }
 
 function strictEncodeURIComponent(value: string) {
@@ -255,30 +184,36 @@ function buildGradePayload() {
     return payload;
 }
 
-export async function POST(request: NextRequest) {
+// Keep only fields needed by the course mapper, excluding personal details and portal metadata.
+const scoreFields = new Set([
+    'XNXQDM', 'XNXQDM_DISPLAY', 'KKDWDM_DISPLAY', 'XSKCH', 'KCH', 'KXH', 'XSKCM', 'KCM',
+    'XF', 'XFJD', 'WID', 'ZCJ', 'QMCJ', 'SYCJ', 'QMCJXS', 'SYCJ_DISPLAY', 'ZCJ_DISPLAY',
+    'DJCJMC', 'DJCJLXDM_DISPLAY', 'DJCJLXDM', 'KCLBDM_DISPLAY', 'KCLBDM', 'KCXZDM_DISPLAY',
+    'KCXZDM', 'KSSJ', 'JXBID', 'TSYYDM', 'TSYYDM_DISPLAY', 'XDFSDM', 'XDFSDM_DISPLAY',
+]);
+
+function courseFields(row: Record<string, unknown>) {
+    return Object.fromEntries(Object.entries(row).filter(([name, value]) =>
+        scoreFields.has(name) && (value === null || typeof value === 'number' || typeof value === 'string'),
+    ));
+}
+
+export async function POST(request: Request) {
+    if (!isLocalRequest(request)) return failure('请从本机查分页面提交请求', 403);
+
+    const body = await request.json().catch(() => null);
+    const username = typeof body?.username === 'string' ? body.username.trim() : '';
+    const password = typeof body?.password === 'string' ? body.password : '';
+    const gid = typeof body?.gid === 'string' ? body.gid.trim() : '';
+    if (!username || !password) return failure('请填写完整的医学部账号和密码', 400);
+    if (!GID_REGEX.test(gid)) return failure('请填写医学部成绩查询链接中的 118 位 GID', 400);
+
     try {
-        const body = (await request.json()) as CredentialPayload;
-        const username = body.username?.trim();
-        const password = body.password ?? '';
-        const rawGid = body.gid?.trim();
-
-        if (!username || !password) {
-            return Response.json({ success: false, errMsg: '请填写完整的账号和密码' }, { status: 400 });
-        }
-
-        if (rawGid && !isValidGid(rawGid)) {
-            return Response.json({ success: false, errMsg: 'GID 格式不正确，请重新填写' }, { status: 400 });
-        }
-
-        const gid = rawGid || GRADE_SERVICE_GID;
-        const jar = new SimpleCookieJar();
-
+        const session = new MedSession(request);
         const loginUrl = buildLoginUrl(gid);
-        const loginPage = await fetchWithCookies(loginUrl, jar, {
-            headers: baseHeaders,
-        });
-        if (!loginPage.response.ok) {
-            throw new Error(`登录页请求失败（${loginPage.response.status}）`);
+        const loginPage = await session.load(loginUrl);
+        if (!loginPage.response.ok || loginPage.url.origin !== AUTH_ORIGIN || loginPage.url.pathname !== '/authserver/login') {
+            return failure('无法打开医学部统一身份认证页，请稍后重试', 502);
         }
 
         const html = await loginPage.response.text();
@@ -302,56 +237,31 @@ export async function POST(request: NextRequest) {
         formData.set('execution', execution);
         formData.set('rmShown', '1');
 
-        const loginResult = await fetchWithCookies(loginPage.url, jar, {
-            method: 'POST',
-            body: formData.toString(),
-            headers: {
-                ...baseHeaders,
-                'Content-Type': 'application/x-www-form-urlencoded',
-                Origin: 'https://auth.bjmu.edu.cn',
-                Referer: loginPage.url,
-            },
-        });
-
-        if (!loginResult.response.ok) {
-            throw new Error(`统一身份认证失败（${loginResult.response.status}）`);
+        // Only submit credentials to the original, locally constructed CAS login URL.
+        const loginResult = await session.load(loginUrl, formData);
+        await loginResult.response.body?.cancel();
+        if (!loginResult.response.ok || loginResult.url.origin !== GRADE_ORIGIN) {
+            return failure('医学部登录未完成，请检查账号、密码和 GID。如需额外验证，请到医学部官网完成。', 401);
         }
 
-        const loginContent = await loginResult.response.text();
-        if (loginContent.includes('统一身份认证平台')) {
-            throw new Error('统一身份认证失败，请检查账号或密码');
+        const gradeResult = await session.load(GRADE_QUERY_URL, buildGradePayload());
+        if (!gradeResult.response.ok || gradeResult.url.origin !== GRADE_ORIGIN) {
+            return failure('医学部成绩服务未返回成绩，请检查 GID 或稍后重试', 502);
         }
 
-        const gradePayload = buildGradePayload();
-        const gradeResponse = await fetchWithCookies(GRADE_QUERY_URL, jar, {
-            method: 'POST',
-            body: gradePayload.toString(),
-            headers: {
-                ...baseHeaders,
-                Origin: 'https://apps.bjmu.edu.cn',
-                Referer: loginResult.url || GRADE_INDEX_URL,
-                'X-Requested-With': 'XMLHttpRequest',
-                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-            },
-        });
-
-        if (!gradeResponse.response.ok) {
-            throw new Error(`成绩接口请求失败（${gradeResponse.response.status}）`);
+        const result = await gradeResult.response.json();
+        const rows = result?.datas?.xscjcx?.rows;
+        if ((result?.code !== '0' && result?.code !== 0) || !Array.isArray(rows)) {
+            return failure('医学部成绩数据格式异常，请检查 GID 或稍后重试', 502);
         }
 
-        const data = await gradeResponse.response.json();
-
-        if (data?.code !== '0' && data?.code !== 0) {
-            throw new Error('医学部成绩接口返回错误');
-        }
-
-        return Response.json({ success: true, data });
+        const data = { code: result.code, datas: { xscjcx: { rows: rows.map(courseFields) } } };
+        return Response.json({ success: true, data }, { headers: responseHeaders });
     } catch (error) {
-        const message = error instanceof Error ? error.message : '医学部成绩获取失败';
-        logError('接口调用失败', {
-            errMsg: message,
-            stack: error instanceof Error ? error.stack : undefined,
-        });
-        return Response.json({ success: false, errMsg: message }, { status: 500 });
+        if (error instanceof Error && error.name === 'TimeoutError') {
+            return failure('医学部成绩查询超时，请稍后重试', 504);
+        }
+        // Network and parsing errors may contain login URLs, tickets or personal information.
+        return failure('无法完成医学部查询，请检查校园网连接或稍后重试', 502);
     }
 }

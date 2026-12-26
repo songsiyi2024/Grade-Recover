@@ -189,6 +189,7 @@ export function NewBlockCard({
 
       {sortedNewIndices.map((index) => (
         <CourseRow
+            classic
           key={courses[index].id + index}
           course={courses[index]}
           index={index}

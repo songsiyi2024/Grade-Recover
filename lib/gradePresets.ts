@@ -32,6 +32,24 @@ export type PresetConfig = {
 
 export const LETTER_GRADES: LetterGrade[] = ['A+', 'A', 'A-', 'B+', 'B', 'B-', 'C+', 'C', 'C-', 'D+', 'D', 'F'];
 
+// Transcript bands are visual references, independent of any GPA conversion.
+export const LETTER_BANDS = {
+    'A+': [95, 100], A: [90, 94], 'A-': [85, 89],
+    'B+': [81, 84], B: [78, 80], 'B-': [75, 77],
+    'C+': [72, 74], C: [68, 71], 'C-': [64, 67],
+    D: [60, 63], F: [0, 59],
+} as const;
+
+export function letterColorScore(score: string | number): number | null {
+    if (typeof score !== "string" || getGlobalPreset().id !== "no_calculation") return null;
+    if (score === "A+") return 100;
+    // Legacy imports can contain D+, which is absent from the transcript bands.
+    if (score === "D+") return 62;
+    if (!Object.hasOwn(LETTER_BANDS, score)) return null;
+    const [low, high] = LETTER_BANDS[score as keyof typeof LETTER_BANDS];
+    return (low + high) / 2;
+}
+
 // Preset definitions
 export const PRESETS: Record<PresetId, PresetConfig> = {
     no_calculation: {

@@ -1,5 +1,5 @@
 import type { IsopScores, ScoreBase } from "./api";
-import { convertLetterGrade, type LetterGrade, LETTER_GRADES } from "./gradePresets";
+import { convertLetterGrade, type LetterGrade, LETTER_GRADES, letterColorScore } from "./gradePresets";
 
 // Non-letter-grade special values that always return null GPA
 const STATIC_GPA: Record<string, number | null> = {
@@ -12,8 +12,8 @@ const STATIC_GPA: Record<string, number | null> = {
 };
 
 const DESCRIPTION: Record<string, string> = {
-  P: "通过",
-  NP: "未通过",
+  P: "合格",
+  NP: "不合格",
   EX: "免修",
   IP: "跨学期",
   I: "缓考",
@@ -30,27 +30,25 @@ function normalizeCourseTypeName(value: string | undefined): string {
   if (!trimmed) {
     return "未分类";
   }
-  const normalized = trimmed.replace(/必修课/g, "必修").replace(/选修课/g, "选修").trim();
-  return normalized || "未分类";
+  return trimmed;
 }
 
-function normalizeScoreFromIsop(score: string): string | number {
-  if (score === "合格") return "P";
-  if (score === "不合格") return "NP";
+export function normalizeScoreFromIsop(score: string): string | number {
+  score = String(score ?? "").trim().toUpperCase().replace(/＋/g, "+").replace(/[－−]/g, "-");
+  if (!score || score === "未出分" || score === "待公布") return "—";
+  if (score === "合格" || score === "通过") return "P";
+  if (score === "不合格" || score === "未通过") return "NP";
   if (score === "缓考") return "I";
   if (score === "免修") return "EX";
-  const number = Number(score);
-  if (Number.isNaN(number)) return score;
-  return number;
+  if (score === "跨学期") return "IP";
+  if (score === "退课") return "W";
+  return /^\d+(?:\.\d+)?$/.test(score) ? Number(score) : score;
 }
 
 export function checkScore(score: string) {
-  const number = Number(score);
-  if (!Number.isNaN(number)) {
-    return number <= 100.001 && number >= -0.001;
-  }
+  if (/^\d+(\.\d+)?$/.test(score)) return Number(score) <= 100;
   // Check special grades (P, NP, EX, etc.) and letter grades
-  return STATIC_GPA[score] !== undefined || LETTER_GRADES.includes(score as LetterGrade);
+  return Object.hasOwn(STATIC_GPA, score) || LETTER_GRADES.includes(score as LetterGrade);
 }
 
 export function courseGpaFromNormalizedScore(
@@ -58,7 +56,7 @@ export function courseGpaFromNormalizedScore(
 ): number | null {
   const number = Number(score);
   if (!Number.isNaN(number)) {
-    if (number >= 60) {
+    if (number >= 60 && number <= 100) {
       return 4 - (3 * Math.pow(100 - number, 2)) / 1600;
     }
     return null;
@@ -89,9 +87,10 @@ export function isFail(score: string | number): boolean {
   );
 }
 
-export function isFull (score: string | number): boolean {
+/** Whether the row gets the full-mark rainbow. Does not determine GPA eligibility. */
+export function isFull(score: string | number): boolean {
   if (LETTER_GRADES.includes(score as LetterGrade)) {
-    return convertLetterGrade(score as string) == 4.0
+    return letterColorScore(score) === 100 || convertLetterGrade(String(score)) === 4;
   }
   return Number(score) > 99.995;
 }
@@ -100,7 +99,7 @@ function shouldCalcCredit(score: string | number): boolean {
   // Include all courses that count as attempted or earned credits
   // Exclude only: deferred exams (I), withdrawn (W), and in-progress (IP)
   // Include: pass (P), exempt (EX), fail (F/NP), and all numeric grades
-  const excludedStatuses = ['I', 'W', 'IP'];
+  const excludedStatuses = ['I', 'W', 'IP', '—'];
   if (typeof score === 'string' && excludedStatuses.includes(score)) {
     return false;
   }
@@ -108,16 +107,13 @@ function shouldCalcCredit(score: string | number): boolean {
 }
 
 function parseTeacher(line: string | undefined): string {
-  if (!line) return "（无教师信息）";
-  const parts = line.split(",");
+  if (!line) return "";
+  const parts = line.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+  if (!parts.length) return "";
   const teacher = parts[0];
-  const res = /^[^-]+-([^$]+)\$([^$]*)\$([^$]*)$/.exec(teacher);
-  if (res) {
-    return `${res[1]}（${res[2]}）${
-      parts.length > 1 ? `等${parts.length}人` : ""
-    }`;
-  }
-  return `${teacher}${parts.length > 1 ? ` 等${parts.length}人` : ""}`;
+  const match = /^(?:[^$-]+-)?([^$]+)\$([^$]*)/.exec(teacher);
+  const name = match ? match[1] + (match[2] ? "（" + match[2] + "）" : "") : teacher;
+  return name + (parts.length > 1 ? "等" + parts.length + "人" : "");
 }
 
 function firstTeacherName(line: string | undefined): string {
@@ -211,7 +207,7 @@ function extraInfos(row: ScoreBase): CourseExtra[] {
       "skjsxm" as keyof ScoreBase,
       {
         label: "教师信息",
-        value: row.skjsxm,
+        value: parseTeacher(row.skjsxm),
       },
     ]);
   }
@@ -236,7 +232,7 @@ function extraInfos(row: ScoreBase): CourseExtra[] {
 
   return interestingKeys
     .map(([, extra]) => extra)
-    .filter((extra) => extra.value && extra.value.trim().length > 0);
+    .filter((extra) => extra.value && String(extra.value).trim().length > 0);
 }
 
 export type Course = {
@@ -307,12 +303,12 @@ export function parseScore(json: IsopScores): ParseResult {
       id: raw.kch,
       name: raw.kcmc,
       type,
-      year: Number.parseInt(raw.xnd, 10),
-      semester: Number.parseInt(raw.xq, 10),
+      year: extractStartYear(raw.xnd) ?? extractStartYear(raw.xndxqpx) ?? NaN,
+      semester: Number.parseInt(extractSemester(raw.xq, raw.xndxqpx), 10),
       semName: `${raw.xnd}-${raw.xq}`,
       semNameOriginal: raw.xndxqpx,
       termKey,
-      credit: Number.parseFloat(raw.xf),
+      credit: Number.parseFloat(raw.xf) || 0,
       score: normalizedScore,
       trueScore: normalizedScore,
       isopGpa:
@@ -328,12 +324,10 @@ export function parseScore(json: IsopScores): ParseResult {
 
   const semesters: Record<string, Semester> = {};
   courses.forEach((course, idx) => {
-    const semKey = course.semName;
+    const semKey = course.termKey;
     if (!semesters[semKey]) {
       semesters[semKey] = {
-        name: `${Number.isNaN(course.year) ? "--" : course.year}学年 第${
-          Number.isNaN(course.semester) ? "--" : course.semester
-        }学期`,
+        name: formatSemesterTitle(course.semNameOriginal, course.year, course.semester),
         year: course.year,
         semester: course.semester,
         courseList: [],
@@ -351,7 +345,7 @@ export function parseScore(json: IsopScores): ParseResult {
 
   return {
     courses,
-    isopGpa: json.xslb === "yjs" ? null : json.gpa.gpa,
+    isopGpa: json.xslb === "yjs" ? null : json.gpa?.gpa || null,
     semesters: semestersArr,
   };
 }
@@ -423,25 +417,34 @@ function normalizeAcademicYearRange(
 }
 
 function extractSemester(xq: string | undefined, fallback: string | undefined): string {
-  const direct = (xq ?? "").trim();
-  if (direct) {
-    return direct;
-  }
-  if (!fallback) {
-    return "";
-  }
-  const matched = /第\s*(\d)\s*学期/.exec(fallback);
-  if (matched) {
-    return matched[1];
-  }
-  const digits = fallback.match(/\d+/);
-  if (digits && digits[0]) {
-    return digits[0];
+  for (const value of [xq, fallback]) {
+    const text = value?.trim();
+    if (!text) continue;
+    const token = /^(?:第\s*)?(\d{1,2}|[一二三四])$/.exec(text)?.[1]
+      ?? /(\d{1,2}|[一二三四])\s*学期/.exec(text)?.[1]
+      ?? /\d{2,4}[-–—]\d{2,4}[-–—](\d)$/.exec(text)?.[1];
+    if (token) return String(/^\d/.test(token) ? Number(token) : "〇一二三四".indexOf(token));
   }
   return "";
 }
 
-function extractStartYear(value: string): number | null {
+/** Treehole uses the starting and ending years, including for summer term 3. */
+export function formatSemesterTitle(label = "", year?: number, semester?: number): string {
+  const start = year ?? extractStartYear(label);
+  const term = semester ?? Number.parseInt(extractSemester(undefined, label), 10);
+  if (start == null || !Number.isFinite(start) || !Number.isFinite(term) || term < 1) {
+    return label.trim() || "未分学期";
+  }
+  const shortYear = (value: number) => String(value % 100).padStart(2, "0");
+  return `${shortYear(start)}-${shortYear(start + 1)}学年度${term}学期`;
+}
+
+export function classicSemesterTitle(title: string) {
+  // Use the same normalized semester as the simple view, keeping any campus suffix.
+  return title.replace(/^(\d{2})-\d{2}学年度(\d+)学期/, "$1学年 第$2学期");
+}
+
+function extractStartYear(value = ""): number | null {
   const trimmed = value.trim();
   if (!trimmed) {
     return null;
@@ -512,6 +515,12 @@ export function fix(num: string | number, dig: number) {
 
 export function describe(score: string | number) {
   return DESCRIPTION[score] || "-.--";
+}
+
+export function scoreLabel(score: string | number): string {
+  if (score === "EX" || score === "免修") return "EX";
+  if (score === "W" || score === "退课") return "W";
+  return DESCRIPTION[score] ?? String(score);
 }
 
 export function scoreTampered(courses: Course[]) {

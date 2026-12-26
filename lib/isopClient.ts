@@ -1,24 +1,34 @@
-import type { ApiResult } from "@/lib/api";
+import type { ApiResult } from "./api";
 
-type MainCampusCredentials = {
-  username: string;
-  password: string;
+export type Challenge = {
+  id: string;
+  method: "otp" | "sms" | "email" | null;
+  image?: string;
+  sentAt?: number;
 };
 
-export async function fetchMainCampusScores(credentials: MainCampusCredentials): Promise<ApiResult> {
-  const { username, password } = credentials;
-  const url = `/api/iaaa?username=${encodeURIComponent(username)}&password=${encodeURIComponent(password)}`;
-  const response = await fetch(url, {
-    method: "GET",
-    headers: {
-      "Content-Type": "application/json",
-    },
+export type LoginRequest = {
+  action: "query" | "send" | "captcha";
+  username: string;
+  id?: string;
+  password?: string;
+  code?: string;
+  captcha?: string;
+};
+
+export type LoginReply = ApiResult | {
+  success: false;
+  challenge: Challenge;
+  errMsg?: string;
+};
+
+export async function fetchMainCampusScores(input: LoginRequest): Promise<LoginReply> {
+  const response = await fetch("/api/iaaa", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
     cache: "no-store",
+    redirect: "error",
   });
-
-  if (!response.ok) {
-    throw new Error(`本部成绩接口返回异常（${response.status}）`);
-  }
-
-  return (await response.json()) as ApiResult;
+  return response.json();
 }

@@ -19,10 +19,10 @@ export type YjsScores = {
   xslb: "yjs";
 
   /** 研究生学号 */
-  xh: string;
+  xh?: string;
 
   /** 研究生姓名 */
-  xm: string;
+  xm?: string;
 
   /** 研究生成绩信息列表 */
   scoreLists: Array<{
@@ -61,7 +61,7 @@ export type BksScores = {
   xslb: "bks";
 
   /** 本科生基本信息 */
-  jbxx: {
+  jbxx?: {
     /** 学号 */
     xh: string;
 

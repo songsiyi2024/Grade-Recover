@@ -99,9 +99,12 @@ export function GradePresetProvider({ children }: { children: React.ReactNode })
     return PRESETS[presetId];
   }, [presetId, customMappings, customStrategy]);
 
-  // Sync to global preset whenever config changes
+  // Publish the new config to consumers only after the shared calculation
+  // functions use it. Their memoized results depend on this value.
+  const [applied, setApplied] = useState(presetConfig);
   useEffect(() => {
     setGlobalPreset(presetConfig);
+    setApplied(presetConfig);
   }, [presetConfig]);
 
   const setPresetId = useCallback((id: PresetId) => {
@@ -119,7 +122,7 @@ export function GradePresetProvider({ children }: { children: React.ReactNode })
   const value = useMemo<GradePresetContextValue>(
     () => ({
       presetId,
-      presetConfig,
+      presetConfig: applied,
       customMappings,
       customStrategy,
       setPresetId,
@@ -128,7 +131,7 @@ export function GradePresetProvider({ children }: { children: React.ReactNode })
     }),
     [
       presetId,
-      presetConfig,
+      applied,
       customMappings,
       customStrategy,
       setPresetId,

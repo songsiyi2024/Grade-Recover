@@ -1,254 +1,233 @@
 'use client';
 
-import { ChangeEvent, useId, useState } from 'react';
-import { useAuth } from '@/context/AuthContext';
-import { ScoreMode, SemesterMixMode, useOptions } from '@/context/OptionsContext';
-import { GID_REGEX, extractGid } from '@/lib/gid';
-import { fetchMedCampusGid } from '@/lib/pkuhscClient';
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useScoreContext } from "@/context/ScoreContext";
+import { useOptions, type ScoreMode } from "@/context/OptionsContext";
+import { parseScore } from "@/lib/scoreParser";
+import { fetchMainCampusScores, type Challenge, type LoginRequest } from "@/lib/isopClient";
+import { fetchMedCampusScores, mergeScores } from "@/lib/pkuhscClient";
+import { extractGid } from "@/lib/gid";
+import { importGrades } from "@/site/importGrades";
+import { transcript } from "@/site/transcript";
+import { SymbolIcon } from "./SymbolIcon";
 
-type HeaderProps = {
-    onShowGidHelp: () => void;
-};
+const methods = { otp: "手机令牌", sms: "短信验证码", email: "邮件验证码" };
 
-export function Header({ onShowGidHelp }: HeaderProps) {
-    const {
-        username,
-        mainPassword,
-        medPassword,
-        samePassword,
-        gid,
-        setUsername,
-        setMainPassword,
-        setMedPassword,
-        setSamePassword,
-        setGid,
-    } = useAuth();
-    const { mode, setMode, semesterMixMode, setSemesterMixMode } = useOptions();
+export function Header({ initialPaste = false } = {}) {
+  const [paste, setPaste] = useState(initialPaste);
+  return (
+    <section className="query-pane">
+      <div className="query-title">
+        <h1>{paste ? "导入成绩" : "北大成绩查询"}</h1>
+      </div>
+      {paste ? <PasteForm /> : <LoginForm />}
+      <button className="alt-action" onClick={() => setPaste(!paste)}>
+        <SymbolIcon name={paste ? "back" : "paste"} />
+        {paste ? "返回账号查询" : "从树洞粘贴成绩"}
+      </button>
+    </section>
+  );
+}
 
-    const [autoGidLoading, setAutoGidLoading] = useState(false);
+function LoginForm() {
+  const { show } = useScoreContext();
+  const { mode, setMode, semesterMixMode, setSemesterMixMode } = useOptions();
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [medPassword, setMedPassword] = useState("");
+  const [gid, setGid] = useState("");
+  const [visible, setVisible] = useState(false);
+  const [challenge, setChallenge] = useState<Challenge>();
+  const [code, setCode] = useState("");
+  const [captcha, setCaptcha] = useState("");
+  const [busy, setBusy] = useState<LoginRequest["action"]>();
+  const [error, setError] = useState("");
+  const [remaining, setRemaining] = useState(0);
+  const method = challenge?.method;
+  const sentAt = challenge?.sentAt;
 
-    const usernameId = useId();
-    const modeId = useId();
-    const mainPasswordId = useId();
-    const medPasswordId = useId();
-    const samePasswordId = useId();
-    const semesterMixId = useId();
-    const gidId = useId();
+  useEffect(() => {
+    if (!sentAt) { setRemaining(0); return; }
+    const tick = () => setRemaining(Math.max(0, Math.ceil((sentAt + 60_000 - Date.now()) / 1000)));
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [sentAt]);
 
-    const handleModeChange = (event: ChangeEvent<HTMLSelectElement>) => {
-        setMode(event.target.value as ScoreMode);
-    };
+  function resetChallenge() {
+    setChallenge(undefined);
+    setCode("");
+    setCaptcha("");
+    setError("");
+  }
 
-    const handleSemesterMixChange = (event: ChangeEvent<HTMLSelectElement>) => {
-        setSemesterMixMode(event.target.value as SemesterMixMode);
-    };
+  async function run(action: LoginRequest["action"]) {
+    if (busy) return;
+    setError("");
+    setVisible(false);
+    setBusy(action);
+    try {
+      const user = username.trim();
+      const medGid = extractGid(gid);
+      if (!user) return setError("请填写学号。");
+      if (mode !== "main" && !medGid) return setError("请粘贴医学部成绩页地址或有效的 GID。");
+      const main = mode === "med" ? null : await fetchMainCampusScores({
+        username: user, action, id: challenge?.id,
+        ...(action === "query" && { password, code: code.trim(), captcha: captcha.trim() }),
+      });
+      if (!mounted.current) return;
+      if (main && !main.success) {
+        const next = "challenge" in main ? main.challenge : undefined;
+        setChallenge(next);
+        if (action === "query" || action === "send") setCode("");
+        if (action !== "send") setCaptcha("");
+        if (!next) setPassword("");
+        setError(main.errMsg ?? "");
+        return;
+      }
+      const med = mode === "main" ? null : await fetchMedCampusScores({
+        username: user, password: mode === "med" ? password : medPassword,
+        gid: medGid!, excludeMainCampus: mode === "mixed",
+      });
+      if (!mounted.current) return;
+      resetChallenge();
+      setPassword("");
+      setMedPassword("");
+      const data = main && med ? mergeScores(main, med) : main ?? med;
+      if (!data?.success) return setError(data?.errMsg ?? "没有获取到成绩。");
+      const parsed = parseScore(data);
+      if (!parsed.courses.length) return setError("本次查询暂无已公布的成绩。");
+      if (mode === "mixed" && semesterMixMode === "split") {
+        parsed.semesters = parsed.semesters.flatMap(term => ["main", "med"].map(campus => ({
+          ...term, name: term.name + (campus === "med" ? " · 医学部" : " · 本部"),
+          courseList: term.courseList.filter(i => parsed.courses[i].campus === campus),
+        })).filter(term => term.courseList.length));
+      }
+      show({ ...parsed, source: mode === "main" ? "校内门户" : mode === "med" ? "医学部" : "混合查询" });
+    } catch {
+      resetChallenge();
+      setPassword("");
+      setMedPassword("");
+      setError("查询未完成，请确认本机服务正在运行，或尝试粘贴成绩。");
+    } finally {
+      setBusy(undefined);
+    }
+  }
 
-    const showMainPassword = mode === 'main' || mode === 'mixed';
-    const showMedPasswordField = mode === 'med' || mode === 'mixed';
-    const showSamePasswordToggle = mode === 'mixed';
-    const showSemesterMixSelector = mode === 'mixed';
-    const showGidField = showMedPasswordField;
-    const usingSharedPassword = mode === 'mixed' && samePassword;
-    const gidIsValid = GID_REGEX.test(gid.trim());
-    const medPasswordToUse = usingSharedPassword ? mainPassword : medPassword;
-    const medPasswordLabel = usingSharedPassword ? '本部密码' : '医学部密码';
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    void run("query");
+  }
 
-    return (
-        <header className="bg-white/[0.12] pb-2 rounded-b-3xl">
-            <div className="w-[calc(100%-2*50px)] mx-[50px] max-[1300px]:w-[calc(100%-2*10px)] max-[1300px]:mx-2.5 text-white">
-                <div className="text-[1.5em] py-4">
-                    {' '}
-                    <p className="flex items-center gap-4">
-                        {' '}
-                        <span className="flex-1 basis-0 h-px bg-white/60" aria-hidden="true"></span>{' '}
-                        <span className="tracking-[0.2em] whitespace-nowrap shrink-0"> PKU 成绩查询 </span>{' '}
-                        <span className="flex-1 basis-0 h-px bg-white/60" aria-hidden="true"></span>{' '}
-                    </p>{' '}
-                </div>
-                <div className="flex flex-wrap items-center text-sm">
-                    <div className="flex-grow">
-                        <div className="grid grid-cols-2 gap-y-3 gap-x-4 items-start max-[900px]:grid-cols-1">
-                            <div className="flex flex-col gap-[0.4rem]">
-                                <label className="text-xs text-white/70 tracking-[0.08em]" htmlFor={usernameId}>
-                                    学号
-                                </label>
-                                <input
-                                    id={usernameId}
-                                    type="text"
-                                    className="w-full m-0 rounded-lg py-[0.35rem] px-3 border border-white/45 bg-black/35 text-inherit font-[var(--font-geist-mono),ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,'Liberation_Mono','Courier_New',monospace] text-xs transition-[border-color,box-shadow] duration-150 min-h-8 appearance-none placeholder:text-white/55 focus:outline-none focus:border-[rgba(173,216,230,0.9)] focus:shadow-[0_0_0_2px_rgba(173,216,230,0.35)] focus:bg-black/45 disabled:cursor-not-allowed disabled:bg-black/25 disabled:border-white/25 disabled:text-white/50"
-                                    value={username}
-                                    onChange={(event) => setUsername(event.target.value)}
-                                />
-                            </div>
-                            <div className="flex flex-col gap-[0.4rem]">
-                                <label className="text-xs text-white/70 tracking-[0.08em]" htmlFor={modeId}>
-                                    模式
-                                </label>
-                                <select
-                                    id={modeId}
-                                    className="w-full m-0 rounded-lg py-[0.35rem] px-3 pr-10 border border-white/45 bg-black/35 text-inherit font-[var(--font-geist-mono),ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,'Liberation_Mono','Courier_New',monospace] text-xs transition-[border-color,box-shadow] duration-150 min-h-8 appearance-none bg-[url('data:image/svg+xml,%3Csvg_xmlns=\'http://www.w3.org/2000/svg\'_width=\'12\'_height=\'12\'_viewBox=\'0_0_12_12\'%3E%3Cpath_fill=\'rgba(255,255,255,0.7)\'_d=\'M6_9L1_4h10z\'/%3E%3C/svg%3E')] bg-no-repeat bg-[right_0.75rem_center] bg-[length:12px] focus:outline-none focus:border-[rgba(173,216,230,0.9)] focus:shadow-[0_0_0_2px_rgba(173,216,230,0.35)] focus:bg-black/45"
-                                    value={mode}
-                                    onChange={handleModeChange}>
-                                    <option value="main">本部</option>
-                                    <option value="med">医学部</option>
-                                    <option value="mixed">混合模式</option>
-                                </select>
-                            </div>
-                            {showMainPassword && (
-                                <div
-                                    className={`flex flex-col gap-[0.4rem]${
-                                        mode === 'main' ? ' col-span-2 max-[900px]:col-span-1' : ''
-                                    }`}>
-                                    <label className="text-xs text-white/70 tracking-[0.08em]" htmlFor={mainPasswordId}>
-                                        本部密码
-                                    </label>
-                                    <input
-                                        id={mainPasswordId}
-                                        type="password"
-                                        className="w-full m-0 rounded-lg py-[0.35rem] px-3 border border-white/45 bg-black/35 text-inherit font-[var(--font-geist-mono),ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,'Liberation_Mono','Courier_New',monospace] text-xs transition-[border-color,box-shadow] duration-150 min-h-8 appearance-none placeholder:text-white/55 focus:outline-none focus:border-[rgba(173,216,230,0.9)] focus:shadow-[0_0_0_2px_rgba(173,216,230,0.35)] focus:bg-black/45 disabled:cursor-not-allowed disabled:bg-black/25 disabled:border-white/25 disabled:text-white/50"
-                                        value={mainPassword}
-                                        onChange={(event) => setMainPassword(event.target.value)}
-                                    />
-                                </div>
-                            )}
-                            {showMedPasswordField && (
-                                <div
-                                    className={`flex flex-col gap-[0.4rem]${
-                                        mode === 'med' ? ' col-span-2 max-[900px]:col-span-1' : ''
-                                    }`}>
-                                    <label
-                                        className="text-xs text-white/70 tracking-[0.08em]"
-                                        htmlFor={medPasswordId}
-                                        title={
-                                            usingSharedPassword ? '登录时沿用本部密码（仍会保存此处输入）' : undefined
-                                        }>
-                                        医学部密码
-                                    </label>
-                                    <input
-                                        id={medPasswordId}
-                                        type="password"
-                                        className="w-full m-0 rounded-lg py-[0.35rem] px-3 border border-white/45 bg-black/35 text-inherit font-[var(--font-geist-mono),ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,'Liberation_Mono','Courier_New',monospace] text-xs transition-[border-color,box-shadow] duration-150 min-h-8 appearance-none placeholder:text-white/55 focus:outline-none focus:border-[rgba(173,216,230,0.9)] focus:shadow-[0_0_0_2px_rgba(173,216,230,0.35)] focus:bg-black/45 disabled:cursor-not-allowed disabled:bg-black/25 disabled:border-white/25 disabled:text-white/50"
-                                        value={medPassword}
-                                        onChange={(event) => setMedPassword(event.target.value)}
-                                        disabled={usingSharedPassword}
-                                        aria-disabled={usingSharedPassword}
-                                    />
-                                </div>
-                            )}
-                            {showGidField && (
-                                <div className="flex flex-col gap-[0.4rem] col-span-2 max-[900px]:col-span-1">
-                                    <label
-                                        className="text-xs text-white/70 tracking-[0.08em] flex items-center gap-2"
-                                        htmlFor={gidId}>
-                                        GID
-                                        <button
-                                            type="button"
-                                            onClick={onShowGidHelp}
-                                            className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-white/60 text-xs font-semibold text-white/80 transition hover:border-white hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
-                                            aria-label="如何获取 GID">
-                                            ?
-                                        </button>
-                                    </label>
-                                    <div className="flex gap-2">
-                                        <input
-                                            id={gidId}
-                                            type="text"
-                                            className="flex-1 w-full m-0 rounded-lg py-[0.35rem] px-3 border border-white/45 bg-black/35 text-inherit font-[var(--font-geist-mono),ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,'Liberation_Mono','Courier_New',monospace] text-xs transition-[border-color,box-shadow] duration-150 min-h-8 appearance-none placeholder:text-white/55 focus:outline-none focus:border-[rgba(173,216,230,0.9)] focus:shadow-[0_0_0_2px_rgba(173,216,230,0.35)] focus:bg-black/45"
-                                            placeholder="粘贴包含 gid_ 参数的链接或直接输入 GID"
-                                            value={gid}
-                                            onChange={(event) => setGid(event.target.value)}
-                                        />
-                                        <button
-                                            type="button"
-                                            className="rounded-md border border-white/50 px-3 text-xs font-semibold uppercase tracking-wide text-white/80 transition hover:border-white hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 disabled:opacity-60"
-                                            onClick={() => {
-                                                const parsed = extractGid(gid);
-                                                if (parsed) {
-                                                    if (!gidIsValid || parsed !== gid) {
-                                                        setGid(parsed);
-                                                    }
-                                                    window.alert('已解析出 GID，请确认后再查询。');
-                                                } else {
-                                                    window.alert('未能解析出有效的 GID，请粘贴包含 gid_ 参数的链接。');
-                                                }
-                                            }}>
-                                            解析
-                                        </button>
-                                        <button
-                                            type="button"
-                                            className="rounded-md border border-white/50 px-3 text-xs font-semibold uppercase tracking-wide text-white/80 transition hover:border-white hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 disabled:opacity-60"
-                                            disabled={autoGidLoading}
-                                            onClick={async () => {
-                                                const normalizedUsername = username.trim();
-                                                if (!normalizedUsername) {
-                                                    window.alert('请先填写学号');
-                                                    return;
-                                                }
-                                                if (!medPasswordToUse) {
-                                                    window.alert(`请先填写${medPasswordLabel}`);
-                                                    return;
-                                                }
+  return (
+    <form onSubmit={submit} method="post" autoComplete="off">
+      <p className="subtitle">{challenge ? "请完成统一身份认证要求的验证。" : "使用北京大学统一身份认证账号查分"}</p>
+      <fieldset disabled={!!busy}>
+        <label className="form-label" htmlFor="student">学号</label>
+        <div className="field">
+          <SymbolIcon name="user" />
+          <input id="student" placeholder="请输入学号" value={username} required maxLength={80}
+            onChange={e => { setUsername(e.target.value); resetChallenge(); }} />
+          <select aria-label="校区" value={mode} onChange={e => {
+            setMode(e.target.value as ScoreMode);
+            setPassword(""); setMedPassword(""); setGid(""); resetChallenge();
+          }}>
+            <option value="main">本部</option>
+            <option value="med">医学部</option>
+            <option value="mixed">混合</option>
+          </select>
+        </div>
+        <label className="form-label" htmlFor="password">{mode === "med" ? "医学部密码" : "门户密码"}</label>
+        <div className="field">
+          <SymbolIcon name="lock" />
+          <input id="password" required type={visible ? "text" : "password"} value={password}
+            placeholder="请输入密码" maxLength={200} onChange={e => setPassword(e.target.value)} />
+          <button type="button" className="eye" aria-label={visible ? "隐藏密码" : "显示密码"} onClick={() => setVisible(!visible)}>
+            <SymbolIcon name={visible ? "hide" : "eye"} />
+          </button>
+        </div>
+        {mode === "mixed" && <>
+          <label className="form-label" htmlFor="medPassword">医学部密码</label>
+          <div className="field"><input id="medPassword" type="password" value={medPassword} required
+            onChange={e => setMedPassword(e.target.value)} placeholder="请输入医学部密码" /></div>
+          <label className="form-label">
+            <input type="checkbox" checked={semesterMixMode === "merge"}
+              onChange={e => setSemesterMixMode(e.target.checked ? "merge" : "split")} /> 合并两校区同一学期的课程
+          </label>
+        </>}
+        {mode !== "main" && <>
+          <label className="form-label" htmlFor="gid">医学部成绩页地址或 GID</label>
+          <div className="field"><input id="gid" value={gid} required onChange={e => setGid(e.target.value)}
+            placeholder="粘贴含 gid_ 参数的完整网址" /></div>
+        </>}
+        {method && <>
+          <label className="form-label" htmlFor="code">{methods[method]}</label>
+          <div className="field">
+            <input autoFocus id="code" inputMode="numeric" autoComplete="one-time-code" required value={code}
+              maxLength={12} onChange={e => setCode(e.target.value)}
+              placeholder={method === "otp" ? "请输入北京大学 App 中的动态码" : "请输入验证码"} />
+            {method !== "otp" && <button className="inline-action" type="button" disabled={remaining > 0} onClick={() => run("send")}>
+              {busy === "send" ? "发送中…" : remaining ? remaining + " 秒后重发" : "获取验证码"}
+            </button>}
+          </div>
+        </>}
+        {challenge?.image && <>
+          <label className="form-label" htmlFor="captcha">图形验证码</label>
+          <div className="field">
+            <input id="captcha" required value={captcha} onChange={e => setCaptcha(e.target.value)} placeholder="输入右侧字符" />
+            <button type="button" onClick={() => run("captcha")} title="换一张图形验证码">
+              {/* A single-use, in-memory captcha cannot be sent to the image optimizer. */}
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={challenge.image} alt="图形验证码，点击换一张" />
+            </button>
+          </div>
+        </>}
+        {error && <p role="alert">{error}</p>}
+        <button type="submit" className="primary">
+          {busy === "query" ? "正在查询…" : challenge ? "验证并查询" : "查询成绩"}
+          <SymbolIcon name="right" />
+        </button>
+        <p className="privacy"><SymbolIcon name="shield" />密码仅用于本次查询，本机程序不保存密码或成绩。</p>
+      </fieldset>
+    </form>
+  );
+}
 
-                                                setAutoGidLoading(true);
-                                                try {
-                                                    const result = await fetchMedCampusGid({
-                                                        username: normalizedUsername,
-                                                        password: medPasswordToUse,
-                                                    });
-                                                    if (!result.success) {
-                                                        window.alert(result.errMsg || '自动获取 GID 失败');
-                                                        return;
-                                                    }
-                                                    setGid(result.gid);
-                                                    window.alert('已自动获取 GID，并已填入。');
-                                                } finally {
-                                                    setAutoGidLoading(false);
-                                                }
-                                            }}>
-                                            {autoGidLoading ? '获取中…' : '自动获取'}
-                                        </button>
-                                    </div>
-                                </div>
-                            )}
-                            {showSamePasswordToggle && (
-                                <div className="flex flex-col gap-[0.4rem]">
-                                    <span className="text-xs text-white/70 tracking-[0.08em]">密码一致</span>
-                                    <label
-                                        className="inline-flex items-center gap-[0.4rem] text-[0.8rem] text-white/80 cursor-pointer w-full py-[0.35rem] px-3 rounded-lg border border-white/45 bg-black/35 min-h-8 transition-[border-color,box-shadow,background-color] duration-150 hover:border-[rgba(173,216,230,0.7)] focus-within:border-[rgba(173,216,230,0.9)] focus-within:shadow-[0_0_0_2px_rgba(173,216,230,0.35)] focus-within:bg-black/45"
-                                        htmlFor={samePasswordId}>
-                                        <input
-                                            id={samePasswordId}
-                                            type="checkbox"
-                                            checked={samePassword}
-                                            onChange={(event) => setSamePassword(event.target.checked)}
-                                            className="appearance-none grid place-items-center m-0 w-[1.05rem] h-[1.05rem] rounded-sm border-[1.5px] border-white/60 bg-black/20 transition-[border-color,background-color] duration-150 after:content-[''] after:w-[0.45rem] after:h-[0.75rem] after:border-[0.18rem] after:border-transparent after:border-l-0 after:border-t-0 after:rotate-45 after:-mt-[0.05rem] checked:border-[rgba(173,216,230,0.9)] checked:bg-[rgba(173,216,230,0.2)] checked:after:border-[rgba(173,216,230,0.9)] focus-visible:outline-none focus-visible:shadow-[0_0_0_2px_rgba(173,216,230,0.35)] focus-visible:border-[rgba(173,216,230,0.9)] !h-4 !w-4"
-                                        />
-                                        <span className="text-xs">医学部沿用本部密码</span>
-                                    </label>
-                                </div>
-                            )}
-                            {showSemesterMixSelector && (
-                                <div className="flex flex-col gap-[0.4rem]">
-                                    <label className="text-xs text-white/70 tracking-[0.08em]" htmlFor={semesterMixId}>
-                                        学期内混合方式
-                                    </label>
-                                    <select
-                                        id={semesterMixId}
-                                        className="w-full m-0 rounded-lg py-[0.35rem] px-3 pr-10 border border-white/45 bg-black/35 text-inherit font-[var(--font-geist-mono),ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,'Liberation_Mono','Courier_New',monospace] text-xs transition-[border-color,box-shadow] duration-150 min-h-8 appearance-none bg-[url('data:image/svg+xml,%3Csvg_xmlns=\'http://www.w3.org/2000/svg\'_width=\'12\'_height=\'12\'_viewBox=\'0_0_12_12\'%3E%3Cpath_fill=\'rgba(255,255,255,0.7)\'_d=\'M6_9L1_4h10z\'/%3E%3C/svg%3E')] bg-no-repeat bg-[right_0.75rem_center] bg-[length:12px] focus:outline-none focus:border-[rgba(173,216,230,0.9)] focus:shadow-[0_0_0_2px_rgba(173,216,230,0.35)] focus:bg-black/45"
-                                        value={semesterMixMode}
-                                        onChange={handleSemesterMixChange}>
-                                        <option value="merge">混合</option>
-                                        <option value="split">分列</option>
-                                    </select>
-                                </div>
-                            )}
-                        </div>
-                    </div>
-                </div>
-                <div className="text-sm mt-2 text-gray-200">
-                    注：医学部成绩源包含本部成绩，但一般来说有所迟滞，只有在学期初才会结算上学期的成绩。选用混合模式以获得更及时的本部成绩更新。
-                </div>
-            </div>
-        </header>
-    );
+function PasteForm() {
+  const { show } = useScoreContext();
+  const [text, setText] = useState("");
+  const [html, setHtml] = useState("");
+  const [error, setError] = useState("");
+  return (
+    <form onSubmit={e => {
+      e.preventDefault();
+      try {
+        show({ ...transcript(importGrades(text, html)), source: "粘贴导入" });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "无法识别成绩单。");
+      }
+    }}>
+      <p className="subtitle">在<a href="https://treehole.pku.edu.cn/web/webscore" target="_blank" rel="noreferrer">树洞成绩页</a>全选并复制，再粘贴到下方。</p>
+      <textarea aria-label="成绩内容" required autoFocus spellCheck={false}
+        placeholder={"也可以每行输入一门课，例如\n高等数学,4,92\n大学英语,2,85"}
+        value={text} onChange={e => { setText(e.target.value); setHtml(""); setError(""); }}
+        onPaste={e => {
+          const pasted = e.clipboardData.getData("text/html");
+          if (pasted.includes("course-row")) {
+            e.preventDefault();
+            setHtml(pasted);
+            setText(e.clipboardData.getData("text/plain") || "已复制树洞成绩页");
+            setError("");
+          }
+        }} />
+      {error && <p role="alert">{error}</p>}
+      <button className="primary" type="submit">生成彩色成绩单 <SymbolIcon name="right" /></button>
+      <p className="privacy"><SymbolIcon name="shield" />粘贴内容只在当前页面解析。</p>
+    </form>
+  );
 }

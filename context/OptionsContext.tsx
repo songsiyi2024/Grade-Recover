@@ -6,6 +6,8 @@ export type ScoreMode = "main" | "med" | "mixed";
 export type SemesterMixMode = "merge" | "split";
 
 type OptionsContextValue = {
+  classic: boolean;
+  setClassic: (enabled: boolean) => void;
   hideText: boolean;
   judgeByGpa: boolean;
   mode: ScoreMode;
@@ -21,6 +23,7 @@ type OptionsContextValue = {
 const OptionsContext = createContext<OptionsContextValue | undefined>(undefined);
 
 const STORAGE_KEYS = {
+  classic: "OPTION_CLASSIC_TRANSCRIPT",
   hideText: "OPTION_HIDE_TEXT",
   judgeByGpa: "OPTION_JUDGE_BY_GPA",
   mode: "OPTION_SCORE_MODE",
@@ -29,6 +32,13 @@ const STORAGE_KEYS = {
 } as const;
 
 export function OptionsProvider({ children }: { children: React.ReactNode }) {
+  const [classic, setClassicState] = useState(true);
+  const setClassic = useCallback((value: boolean) => {
+    setClassicState(value);
+    try {
+      localStorage.setItem(STORAGE_KEYS.classic, value ? "1" : "0");
+    } catch { /* In-memory preference when storage is disabled. */ }
+  }, []);
   const [hideText, setHideText] = useState(false);
   const [judgeByGpa, setJudgeByGpa] = useState(false);
   const [mode, setModeState] = useState<ScoreMode>("main");
@@ -37,6 +47,7 @@ export function OptionsProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     try {
+      setClassicState(localStorage.getItem(STORAGE_KEYS.classic) !== "0");
       const storedHide = localStorage.getItem(STORAGE_KEYS.hideText);
       const storedJudge = localStorage.getItem(STORAGE_KEYS.judgeByGpa);
       const storedMode = localStorage.getItem(STORAGE_KEYS.mode);
@@ -124,6 +135,8 @@ export function OptionsProvider({ children }: { children: React.ReactNode }) {
 
   const value = useMemo<OptionsContextValue>(
     () => ({
+      classic,
+      setClassic,
       hideText,
       judgeByGpa,
       mode,
@@ -136,6 +149,8 @@ export function OptionsProvider({ children }: { children: React.ReactNode }) {
       toggleCollapseAllSemesters,
     }),
     [
+      classic,
+      setClassic,
       hideText,
       judgeByGpa,
       mode,

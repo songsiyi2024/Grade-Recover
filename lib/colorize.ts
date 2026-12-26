@@ -1,3 +1,4 @@
+import { letterColorScore } from "./gradePresets";
 import { courseGpaFromNormalizedScore, guessScoreFromGpa, isFail, isFull } from "./scoreParser";
 
 function prec(score: string | number, judgeByGpa: boolean | null | undefined) {
@@ -20,7 +21,7 @@ export function colorizeSemester(
   score: string | number,
   judgeByGpa: boolean | null | undefined,
 ): string {
-  if (cannotJudge(score)) return "hsl(240,50%,90%)";
+  if (cannotJudge(score)) return "hsl(240,30%,88%)";
   return `hsl(${120 * prec(score, judgeByGpa)},${judgeByGpa ? 97 : 100}%,70%)`;
 }
 
@@ -28,8 +29,9 @@ export function colorizeCourse(
   score: string | number,
   judgeByGpa: boolean | null | undefined,
 ): string {
-  if (cannotJudge(score) || Number(score) < 60) return "hsl(340,60%,65%)";
-  return `hsl(${120 * prec(score, judgeByGpa)},${judgeByGpa ? 57 : 60}%,65%)`;
+  const value = letterColorScore(score) ?? score;
+  if (cannotJudge(value) || isFail(score)) return "hsl(340,60%,65%)";
+  return `hsl(${120 * prec(value, judgeByGpa)},${judgeByGpa ? 57 : 60}%,65%)`;
 }
 
 export function colorizeCourseBar(
@@ -39,11 +41,12 @@ export function colorizeCourseBar(
   let colorL;
   let colorR;
   let width;
-  if (cannotJudge(score) || Number(score) < 60) {
-    colorL = colorR = "hsl(240,50%,90%)";
+  const value = letterColorScore(score) ?? score;
+  if (cannotJudge(value) || isFail(score)) {
+    colorL = colorR = "hsl(240,30%,88%)";
     width = isFail(score) ? 0 : 1;
   } else {
-    const p = prec(score, judgeByGpa);
+    const p = prec(value, judgeByGpa);
     colorL = `hsl(${120 * p},${judgeByGpa ? 97 : 100}%,75%)`;
     colorR = `hsl(${120 * p},${judgeByGpa ? 97 : 100}%,70%)`;
     width = Math.max(p, 0.01);
@@ -59,7 +62,7 @@ export function makeScoreGradient(
   score: number | string,
   judgeByGpa: boolean | null | undefined,
 ) {
-  if (isFull(score)) {
+  if (!isFail(score) && isFull(score)) {
     return `linear-gradient(-45deg,
   hsl(120, 90%, 88%), hsl(0, 100%, 91%), hsl(240, 100%, 91%),
   hsl(120, 90%, 88%), hsl(0, 100%, 91%), hsl(240, 100%, 91%),

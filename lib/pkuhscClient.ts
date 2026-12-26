@@ -1,32 +1,17 @@
 'use client';
 
 import type { ApiResult, BksScores } from '@/lib/api';
-import { calcGpa, parseScore } from '@/lib/scoreParser';
+import { GID_REGEX } from '@/lib/gid';
+import { calcGpa, normalizeScoreFromIsop, parseScore } from '@/lib/scoreParser';
+import { LETTER_GRADES, type LetterGrade } from '@/lib/gradePresets';
 
-const BACKEND_URL = 'https://grade-backend.arthals.ink';
-// const BACKEND_URL: string = 'http://localhost:24702';
 const PKUHSC_ENDPOINT = '/api/pkuhsc';
 
 type MedClientParams = {
     username: string;
     password: string;
     excludeMainCampus: boolean;
-    gid?: string;
-};
-
-export type MedGidResult =
-    | {
-          success: true;
-          gid: string;
-      }
-    | {
-          success: false;
-          errMsg: string;
-      };
-
-type MedGidParams = {
-    username: string;
-    password: string;
+    gid: string;
 };
 
 type MedScoreRow = {
@@ -96,119 +81,48 @@ type CampusTag = {
     __termKey?: string;
 };
 
-function resolveEndpoint() {
-    if (!BACKEND_URL) {
-        return {
-            url: PKUHSC_ENDPOINT,
-            credentials: 'same-origin' as const,
-            mode: 'same-origin' as const,
-        };
-    }
-    const trimmed = BACKEND_URL.replace(/\/+$/, '');
-    return {
-        url: `${trimmed}/med-scores`,
-        credentials: 'omit' as const,
-        mode: 'cors' as const,
-    };
-}
-
-function resolveGidEndpoint() {
-    if (!BACKEND_URL) {
-        return {
-            url: '/med-gid',
-            credentials: 'same-origin' as const,
-            mode: 'same-origin' as const,
-        };
-    }
-    const trimmed = BACKEND_URL.replace(/\/+$/, '');
-    return {
-        url: `${trimmed}/med-gid`,
-        credentials: 'omit' as const,
-        mode: 'cors' as const,
-    };
-}
-
-export async function fetchMedCampusGid(params: MedGidParams): Promise<MedGidResult> {
-    try {
-        const target = resolveGidEndpoint();
-        const response = await fetch(target.url, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-            },
-            mode: target.mode,
-            credentials: target.credentials,
-            body: JSON.stringify({
-                username: params.username,
-                password: params.password,
-            }),
-        });
-
-        if (!response.ok) {
-            return {
-                success: false,
-                errMsg: `医学部 GID 接口返回异常（${response.status}）`,
-            };
-        }
-
-        const json = (await response.json()) as MedGidResult;
-        if (!json.success) {
-            return {
-                success: false,
-                errMsg: json.errMsg || '医学部 GID 获取失败',
-            };
-        }
-        return json;
-    } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return {
-            success: false,
-            errMsg: message || '医学部 GID 获取失败',
-        };
-    }
-}
-
 export async function fetchMedCampusScores(params: MedClientParams): Promise<ApiResult> {
+    if (typeof window === 'undefined' || !['127.0.0.1', 'localhost'].includes(window.location.hostname)) {
+        return { success: false, errMsg: '请从本机地址打开查分页面' };
+    }
+    const gid = params.gid?.trim();
+    if (!gid || !GID_REGEX.test(gid)) {
+        return { success: false, errMsg: '请填写医学部成绩查询链接中的 118 位 GID' };
+    }
     try {
-        const target = resolveEndpoint();
-        const response = await fetch(target.url, {
+        const response = await fetch(PKUHSC_ENDPOINT, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
             },
-            mode: target.mode,
-            credentials: target.credentials,
+            mode: 'same-origin',
+            credentials: 'omit',
+            cache: 'no-store',
+            redirect: 'error',
+            signal: AbortSignal.timeout(35000),
             body: JSON.stringify({
                 username: params.username,
                 password: params.password,
-                gid: params.gid,
+                gid,
             }),
         });
-
-        if (!response.ok) {
-            return {
-                success: false,
-                errMsg: `医学部代理接口返回异常（${response.status}）`,
-            };
-        }
 
         const medProxy = (await response.json()) as ProxyResponse;
         if (!medProxy.success) {
             return {
                 success: false,
-                errMsg: medProxy.errMsg ?? '医学部代理接口返回错误',
+                errMsg: medProxy.errMsg ?? '医学部成绩查询失败',
             };
         }
 
         const medJson = medProxy.data;
-        if (medJson.code !== '0' && medJson.code !== 0) {
+        const rows = medJson.datas?.xscjcx?.rows;
+        if (!response.ok || (medJson.code !== '0' && medJson.code !== 0) || !Array.isArray(rows)) {
             return {
                 success: false,
                 errMsg: '医学部成绩接口返回错误',
             };
         }
-
-        const rows = Array.isArray(medJson.datas?.xscjcx?.rows) ? medJson.datas?.xscjcx?.rows ?? [] : [];
 
         const processedRows = processRows(rows, params.excludeMainCampus);
         const scores = convertRowsToBks(processedRows, params.username);
@@ -218,10 +132,11 @@ export async function fetchMedCampusScores(params: MedClientParams): Promise<Api
             ...scores,
         };
     } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
         return {
             success: false,
-            errMsg: message || '医学部成绩获取失败',
+            errMsg: error instanceof Error && error.name === 'TimeoutError'
+                ? '医学部成绩查询超时，请稍后重试'
+                : '无法读取医学部成绩，请确认本机查分服务正在运行',
         };
     }
 }
@@ -531,8 +446,20 @@ function readGpa(row: MedScoreRow): string {
 }
 
 function readScore(row: MedScoreRow): string {
+    // A status or letter can accompany a placeholder in the numeric score field.
+    for (const label of [row.TSYYDM_DISPLAY, row.DJCJMC, row.ZCJ_DISPLAY, row.XDFSDM_DISPLAY]) {
+        if (typeof label !== 'string') continue;
+        const status = normalizeScoreFromIsop(label);
+        if (status === 'EX' || status === 'W') return status;
+    }
     if (isDeferredExam(row)) {
         return '缓考';
+    }
+
+    const grade = normalizeScoreFromIsop(row.DJCJMC ?? '');
+    const binary = row.DJCJLXDM_DISPLAY?.includes('两级制') || row.DJCJLXDM?.includes('200');
+    if (typeof grade === 'string' && LETTER_GRADES.includes(grade as LetterGrade) && !(grade === 'F' && binary)) {
+        return grade;
     }
 
     if (isPassFail(row)) {
